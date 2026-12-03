@@ -4,12 +4,49 @@ declare(strict_types=1);
 
 namespace Thesis\Async;
 
+use const Thesis\Async\Internal\TASKS;
+
 /**
- * Nothing can run and nothing can wake a waiting fiber: no timer, stream or signal is waited for.
- * Thrown into the wait of the fiber that runs the scheduler, a group in {main} or `virtualTime()`,
- * with the place of every suspended fiber in the message. A group fails with it and cancels its tasks;
- * if they still cannot finish, it gives up and throws it.
+ * The loop has a pending wait and no work, timer or stream that can complete it.
  *
  * @api
  */
-final class Deadlock extends \Error {}
+final class Deadlock extends \LogicException
+{
+    /**
+     * @internal
+     */
+    public static function inLoop(): self
+    {
+        $places = [self::waitLocation(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS))];
+
+        foreach (TASKS as $fiber => $_) {
+            if ($fiber->isSuspended()) {
+                /** @var list<array{file?: string, line?: int}> $trace */
+                $trace = new \ReflectionFiber($fiber)->getTrace(DEBUG_BACKTRACE_IGNORE_ARGS);
+                $places[] = self::waitLocation($trace);
+            }
+        }
+
+        return new self(implode("\n", ['The loop has no work that can complete the wait.', ...$places]));
+    }
+
+    private function __construct(string $message)
+    {
+        parent::__construct($message);
+    }
+
+    /**
+     * @param array<array{file?: string, line?: int}> $trace
+     */
+    private static function waitLocation(array $trace): string
+    {
+        foreach ($trace as $frame) {
+            if (isset($frame['file'], $frame['line']) && !str_starts_with($frame['file'], __DIR__ . '/')) {
+                return $frame['file'] . ':' . $frame['line'];
+            }
+        }
+
+        return 'Unknown suspension location';
+    }
+}

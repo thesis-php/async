@@ -4,10 +4,10 @@ declare(strict_types=1);
 
 namespace Thesis\Async;
 
-use Thesis\Async\Internal\Scope;
+use function Thesis\Async\Internal\scope;
 
 /**
- * Lazily runs a callback in the first caller's scope and shares its value or error with all awaiters.
+ * Runs a callback in its first caller and shares the result or failure with all callers.
  *
  * @api
  * @template-covariant T
@@ -15,18 +15,27 @@ use Thesis\Async\Internal\Scope;
 final class Once
 {
     /**
-     * @var \Closure(): T
+     * @var null|\Closure(): T
      */
-    private \Closure $fn;
+    private ?\Closure $fn;
 
     /**
-     * @var ?Deferred<T>
+     * @var ?T
      */
-    private ?Deferred $deferred = null;
+    private mixed $value = null;
+
+    private ?\Throwable $error = null;
+
+    private bool $running = false;
+
+    /**
+     * @var ?Deferred<null>
+     */
+    private ?Deferred $finished = null;
 
     /**
      * @param callable(): T $fn
-     * @param bool $retryOnCancel whether another caller may run $fn again if it throws Cancelled
+     * @param bool $retryOnCancel whether another caller may retry if the callback throws Cancelled
      */
     public function __construct(
         callable $fn,
@@ -37,48 +46,50 @@ final class Once
 
     /**
      * @return T
-     * @throws Cancelled if this caller is cancelled while running or waiting for the callback
-     * @throws OnceCancelled if another caller was cancelled in the callback and retries are disabled
+     * @throws \Throwable if the callback fails
+     * @throws Cancelled if this caller is cancelled
+     * @throws OnceCancelled if cancellation interrupted the callback in another caller and retries are disabled
      */
     public function await(): mixed
     {
-        while (($deferred = $this->deferred) !== null) {
-            try {
-                return $deferred->await();
-            } catch (OnceCancelled $exception) {
-                // The callback can itself throw OnceCancelled from a nested Once. Only a discarded attempt retries.
-                if ($deferred === $this->deferred) {
-                    throw $exception;
-                }
+        scope();
 
-                Scope::current()->throwIfCancelled();
-            }
+        while ($this->running) {
+            ($this->finished ??= new Deferred())->await();
         }
 
-        $deferred = $this->deferred = new Deferred();
+        if ($this->fn === null) {
+            if ($this->error !== null) {
+                throw $this->error;
+            }
+
+            /** @var T */
+            return $this->value;
+        }
+
+        $fn = $this->fn;
+        $this->fn = null;
+        $this->running = true;
 
         try {
-            $value = ($this->fn)();
-
-            $deferred->complete($value);
-
-            return $value;
+            return $this->value = $fn();
         } catch (Cancelled $cancelled) {
             if ($this->retryOnCancel) {
-                $this->deferred = null;
+                $this->fn = $fn;
+            } else {
+                $this->error = new OnceCancelled($cancelled);
             }
-
-            $deferred->fail(new OnceCancelled($cancelled));
 
             throw $cancelled;
-        } catch (\Throwable $exception) {
-            $deferred->fail($exception);
+        } catch (\Throwable $error) {
+            $this->error = $error;
 
-            throw $exception;
+            throw $error;
         } finally {
-            if ($this->deferred !== null) {
-                unset($this->fn);
-            }
+            $this->running = false;
+
+            $this->finished?->complete(null);
+            $this->finished = null;
         }
     }
 

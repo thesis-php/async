@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Thesis\Async;
 
 /**
- * In-process {@see Mutex}: a {@see LocalSemaphore} with one permit, fair in the same way.
+ * An in-process mutex with FIFO acquisition.
  *
  * @api
  */
@@ -22,4 +22,6 @@ final readonly class LocalMutex implements Mutex
     {
         return $this->semaphore->acquire();
     }
+
+    private function __clone() {}
 }

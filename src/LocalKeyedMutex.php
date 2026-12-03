@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Thesis\Async;
 
 /**
- * In-process {@see KeyedMutex}: a {@see LocalKeyedSemaphore} with one permit per key.
+ * An in-process mutex with FIFO acquisition per key.
  *
  * @api
  */
@@ -22,4 +22,6 @@ final readonly class LocalKeyedMutex implements KeyedMutex
     {
         return $this->semaphore->acquire($key);
     }
+
+    private function __clone() {}
 }

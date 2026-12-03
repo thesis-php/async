@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Thesis\Async\Internal;
 
+use Thesis\Async\Group;
 use Thesis\Async\LocalMutex;
+use function Thesis\Async\async;
 use function Thesis\Async\synchronized;
 
 /**
@@ -23,9 +25,9 @@ use function Thesis\Async\synchronized;
  */
 final class Workers
 {
-    private bool $started = false;
-
     private int $workers = 0;
+
+    private bool $started = false;
 
     /**
      * workers that are inside $fn.
@@ -38,23 +40,18 @@ final class Workers
      * @param iterable<TKey, TValue> $items
      * @param positive-int $concurrency
      * @param \Closure(TValue, TKey): mixed $fn
-     * @param callable(TValue): mixed $traced the callable of the user that $fn calls: the task of a worker in the trace
      */
-    public static function start(
-        GroupImpl $group,
-        iterable $items,
-        int $concurrency,
-        \Closure $fn,
-        callable $traced,
-    ): void {
-        new self(
-            group: $group,
-            items: (static fn() => yield from $items)(),
-            mutex: $concurrency === 1 || \is_array($items) ? null : new LocalMutex(),
-            concurrency: $concurrency,
-            fn: $fn,
-            traced: $traced,
-        )->spawn();
+    public static function run(iterable $items, int $concurrency, \Closure $fn): void
+    {
+        async(static function (Group $group) use ($items, $concurrency, $fn) {
+            new self(
+                group: $group,
+                items: (static fn() => yield from $items)(),
+                mutex: $concurrency === 1 || \is_array($items) ? null : new LocalMutex(),
+                concurrency: $concurrency,
+                fn: $fn,
+            )->spawn();
+        });
     }
 
     /**
@@ -62,35 +59,44 @@ final class Workers
      * @param ?LocalMutex $mutex guards advancing the iterator, or null for one worker or an array
      * @param positive-int $concurrency
      * @param \Closure(T, K): mixed $fn
-     * @param callable(T): mixed $traced
      */
     private function __construct(
-        private readonly GroupImpl $group,
+        private readonly Group $group,
         private readonly \Generator $items,
         private readonly ?LocalMutex $mutex,
         private readonly int $concurrency,
         private readonly \Closure $fn,
-        private readonly mixed $traced,
     ) {}
 
     private function spawn(): void
     {
         ++$this->workers;
-        $this->group->spawnWrapped($this->work(...), $this->traced, name: null);
+        $this->group->task($this->work(...));
     }
 
     private function work(): void
     {
-        while (($next = $this->take()) !== null) {
-            // Started before $fn, which may wait: the next item is taken while this one is being processed.
-            // A worker that turns out to be unneeded finds the items exhausted and returns.
-            if (++$this->busy === $this->workers && $this->workers < $this->concurrency) {
-                $this->spawn();
+        try {
+            while (($next = $this->take()) !== null) {
+                // Started before $fn, which may wait: the next item is taken while this one is being processed.
+                // A worker that turns out to be unneeded finds the items exhausted and returns.
+                Task::current()?->throwIfCancelledUnlessShielded();
+
+                if (++$this->busy === $this->workers && $this->workers < $this->concurrency) {
+                    $this->spawn();
+                }
+
+                ($this->fn)($next[0], $next[1]);
+
+                // Release this item before pulling another: its destructor can suspend.
+                unset($next);
+                --$this->busy;
             }
+        } catch (\Throwable $error) {
+            // Releasing the current item can suspend as this frame unwinds. Stop other workers before that.
+            $this->group->cancelChildren();
 
-            ($this->fn)($next[0], $next[1]);
-
-            --$this->busy;
+            throw $error;
         }
     }
 
@@ -113,7 +119,7 @@ final class Workers
     {
         // After a failure the group cancels its tasks, but a lock handed over just before wins over cancellation,
         // and a $fn that catches Cancelled returns normally: nothing more is pulled then.
-        Scope::current()->throwIfCancelled();
+        Task::current()?->throwIfCancelledUnlessShielded();
 
         // A generator is started by valid(): next() is called only from the second item on,
         // so an item is pulled when it is taken, not ahead of it.

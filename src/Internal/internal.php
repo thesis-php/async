@@ -5,64 +5,149 @@ declare(strict_types=1);
 namespace Thesis\Async\Internal;
 
 use Thesis\Async\Cancelled;
-use Thesis\Async\KeyedSemaphore;
-use Thesis\Async\Lock;
-use Thesis\Async\Semaphore;
+use Thesis\Async\Group;
+use Thesis\Async\ScopedValue;
+use function Thesis\Async\async;
 
 /**
- * The key of the current fiber in the per-fiber maps: {@see CURRENT_SCOPE}, {@see CONTEXT}
- * and the locks of `Thesis\Async\synchronized()`. {main} has no \Fiber, so it gets an object of its own.
- *
- * NEVER store the result in a variable: call fiberKey() again every time the key is needed, in `finally` too.
- * The key is the fiber itself. Kept in a local variable while the fiber is suspended, it is a reference
- * from the fiber's own stack to the fiber: a cycle, so the fiber outlives its last reference, with its scope,
- * its values and its locks, until the cycle collector runs. The tests `valueGoesAwayWithFiber`,
- * `fiberSuspendedInRunGoesAwayWithLastReference` and `fiberSuspendedInsideGoesAwayWithLastReference` catch it.
- *
  * @internal
  */
-function fiberKey(): object
-{
-    /** @var \stdClass */
-    static $main = new \stdClass();
+\define(
+    __NAMESPACE__ . '\LOOP',
+    new \ReflectionClass(Loop::class)->newLazyProxy(Loop::get(...)),
+);
 
+/**
+ * @internal
+ * @var \WeakMap<\Fiber<*, *, *, *>, Task>
+ */
+const TASKS = new \WeakMap();
+
+/**
+ * Returns the current fiber or a stable key for {main}.
+ * Fetch the key again after suspension to avoid keeping the fiber alive on its own stack.
+ *
+ * @internal
+ * @return \Fiber<*, *, *, *>
+ */
+function fiberKey(): \Fiber
+{
+    /** @var \Fiber<*, *, *, *> */
+    static $main = new \Fiber(static fn() => null);
+
+    /** @var \Fiber<*, *, *, *> */
     return \Fiber::getCurrent() ?? $main;
 }
 
 /**
- * The common part of `Thesis\Async\synchronized()` and `Thesis\Async\synchronizedKey()`: runs $fn with $lock
- * recorded in $locks under $key, so that the fiber's reentrant calls find it, and releases it whatever $fn ends with.
- *
  * @internal
- * @template TKey
- * @template T
- * @param \ArrayAccess<TKey, Lock> $locks the locks the current fiber holds
- * @param TKey $key
- * @param callable(): T $fn
- * @return T
+ * @var \WeakMap<Task|\Fiber<*, *, *, *>, \WeakMap<ScopedValue<*>, mixed>>
  */
-function holding(\ArrayAccess $locks, mixed $key, Lock $lock, callable $fn): mixed
-{
-    $locks[$key] = $lock;
+const SCOPED_VALUES = new \WeakMap();
 
-    try {
-        return $fn();
-    } finally {
-        // Forgotten before the release: if it throws, the fiber must not stay a holder that takes no lock.
-        unset($locks[$key]);
-        $lock->release();
+/**
+ * @internal
+ * @return Task|\Fiber<*, *, *, *>
+ */
+function scopedValueKey(): Task|\Fiber
+{
+    $fiber = fiberKey();
+
+    return TASKS[$fiber] ?? $fiber;
+}
+
+/**
+ * @internal
+ * @param Task<*> $target
+ */
+function inheritScopedValues(Task $target): void
+{
+    if (\count(SCOPED_VALUES) === 0) {
+        return;
+    }
+
+    $bindings = SCOPED_VALUES[scopedValueKey()] ?? null;
+
+    if ($bindings !== null) {
+        SCOPED_VALUES->offsetSet($target, $bindings);
     }
 }
 
 /**
- * The name of a task of `all()`, `allSettled()`, `some()` and `race()` in a trace: its key.
+ * @internal
+ * @throws Cancelled if the current task is cancelled outside a shield
+ */
+function scope(): Scope
+{
+    $task = Task::current();
+    $task?->throwIfCancelledUnlessShielded();
+
+    return $task ?? Main::Instance;
+}
+
+/**
+ * @internal
+ * @var \WeakMap<\Throwable, array<int, \Throwable>> in the order of addition
+ */
+const SUPPRESSED = new \WeakMap();
+
+/**
+ * @internal
+ */
+function combineFailures(?\Throwable $primary, \Throwable $next): \Throwable
+{
+    if ($primary === null || $next === $primary) {
+        return $next;
+    }
+
+    $errors = SUPPRESSED;
+    $errors[$primary] ??= [];
+    $errors[$primary][spl_object_id($next)] = $next;
+
+    return $primary;
+}
+
+/**
+ * Removes the oldest entry. Advance the array cursor before deleting the entry so the next
+ * dequeue starts at the next entry, even after many entries at the front have been removed.
  *
  * @internal
- * @return ?non-empty-string null for the empty key
+ * @template K of array-key
+ * @template T
+ * @param array<K, T> $queue
+ * @return T|null
  */
-function taskName(int|string $key): ?string
+function dequeue(array &$queue): mixed
 {
-    return $key === '' ? null : (string) $key;
+    $key = key($queue);
+
+    if ($key === null) {
+        return null;
+    }
+
+    // @phpstan-ignore offsetAccess.notFound (key() returned the current entry.)
+    $value = $queue[$key];
+    next($queue);
+    unset($queue[$key]);
+
+    return $value;
+}
+
+/**
+ * @internal
+ */
+const NULL_SENTINEL = new \stdClass();
+
+/**
+ * @internal
+ * @return non-empty-string
+ */
+function nextWatcherId(): string
+{
+    /** @var non-empty-string */
+    static $id = 'a';
+
+    return $id = str_increment($id);
 }
 
 /**
@@ -89,52 +174,42 @@ function some(string $function, int $count, array $tasks): array
         ));
     }
 
-    // Once more than this many have failed, $count successes are no longer possible.
-    $tolerated = \count($tasks) - $count;
     $results = [];
-    $failure = null;
-    $failures = 0;
 
-    GroupImpl::run(static function (GroupImpl $group) use ($count, $tasks, $tolerated, &$results, &$failure, &$failures) {
+    async(static function (Group $group) use ($count, $tasks, &$results) {
+        $failure = null;
+        $possibleSuccesses = \count($tasks);
+
         foreach ($tasks as $key => $task) {
-            $group->spawnWrapped(static function () use (
+            $group->task(static function () use (
                 $key,
                 $task,
                 $group,
                 $count,
-                $tolerated,
+                &$possibleSuccesses,
                 &$results,
                 &$failure,
-                &$failures,
             ) {
                 try {
                     $value = $task();
-                } catch (Cancelled $cancelled) {
-                    throw $cancelled;
                 } catch (\Throwable $error) {
-                    Scope::$tracer?->settled(Scope::current(), null, $error);
+                    if (Task::current()?->isCancellation($error) === true) {
+                        throw $error;
+                    }
 
                     if (\count($results) === $count) {
                         return;
                     }
 
-                    if ($failure === null) {
-                        $failure = $error;
-                    } else {
-                        Suppressed::add($failure, $error);
-                    }
+                    $failure = combineFailures($failure, $error);
 
-                    if (++$failures === $tolerated + 1) {
-                        $group->cancelTasks();
+                    if (--$possibleSuccesses < $count) {
+                        throw $failure;
                     }
 
                     return;
                 }
 
-                Scope::$tracer?->settled(Scope::current(), $value, null);
-
-                // Once failures are decided, the successes left can no longer reach $count:
-                // a late one only lands in $results, which is dropped.
                 if (\count($results) === $count) {
                     return;
                 }
@@ -142,65 +217,13 @@ function some(string $function, int $count, array $tasks): array
                 $results[$key] = $value;
 
                 if (\count($results) === $count) {
-                    $group->cancelTasks();
+                    $group->cancelChildren();
                 }
-            }, $task, taskName($key));
+            }, name: (string) $key);
         }
-    }, function: 'Thesis\Async\\' . $function);
+    });
 
-    if (\count($results) < $count) {
-        /** @var \Throwable $failure */
-        throw $failure;
-    }
+    \assert($results !== []);
 
     return $results;
 }
-
-/**
- * Wraps $fn to run in a new fiber with what the current one has of its own: the scope, the scoped values
- * and the locks of `synchronized()`. For the fiber that runs on in place of the current one, which waits.
- *
- * @internal
- * @template T
- * @param callable(): T $fn
- * @return \Closure(): T
- */
-function inheritingFiber(callable $fn): \Closure
-{
-    $scope = Scope::current();
-    $values = Context::capture();
-    $locks = HELD_LOCKS[fiberKey()] ?? null;
-    $keyedLocks = HELD_KEYED_LOCKS[fiberKey()] ?? null;
-
-    return static function () use ($scope, $values, $locks, $keyedLocks, $fn) {
-        // A constant cannot be written to by offset, its object can.
-        $held = HELD_LOCKS;
-        $heldKeyed = HELD_KEYED_LOCKS;
-
-        if ($locks !== null) {
-            $held[fiberKey()] = $locks;
-        }
-
-        if ($keyedLocks !== null) {
-            $heldKeyed[fiberKey()] = $keyedLocks;
-        }
-
-        return $scope->run(static fn() => Context::run($values, $fn));
-    };
-}
-
-/**
- * Locks taken by `Thesis\Async\synchronized()`, per fiber ({@see fiberKey()}).
- *
- * @internal
- * @var \WeakMap<object, \WeakMap<Semaphore, Lock>>
- */
-const HELD_LOCKS = new \WeakMap();
-
-/**
- * Locks taken by `Thesis\Async\synchronizedKey()`, per fiber and key.
- *
- * @internal
- * @var \WeakMap<object, \WeakMap<KeyedSemaphore, \ArrayObject<array-key, Lock>>>
- */
-const HELD_KEYED_LOCKS = new \WeakMap();

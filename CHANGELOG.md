@@ -7,30 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The package was rewritten around a task-based event loop. Start a group with `async()` and children with `Group::task()`.
+
 ### Added
 
-- Observe read readiness or peer shutdown without starting a fiber with `StreamWatcher::observeReadable()`.
+- Check cancellation without yielding with `throwIfCancelled()`.
 
-- `Service` starts background work in a group. Call `stop()` to shut it down and wait for completion.
-- `group()` starts a task group with tasks and daemons. The task tree controls cancellation.
-- `group()` runs an event loop on PHP 8.6's `Io\Poll` from `{main}`. The loop throws `Deadlock` when
-  nothing can wake a waiting task.
-- `all()`, `allSettled()`, `race()` and `some()` run tasks together. `each()` and `map()` limit concurrency. A repeated input key in `map()` takes its last value in input order.
-- `timeout()`, `timeoutOr()` and `remaining()` manage deadlines. `shield()` protects cleanup from cancellation.
-- `delay()` waits on a timer, and `checkpoint()` yields to the event loop and checks cancellation.
-- `suspend()` lets callers build their own waiting primitives. `onCancel()` and `isCancelled()` work without a wait.
-- `Deferred`, `Channel` and `ScopedValue` let tasks share results, send values and read scoped state.
-- `Once` shares a lazily computed value or error and can retry after cancellation.
-- `suppressed()` retrieves failures that a group did not rethrow.
-- `Mutex`, `Semaphore` and their keyed variants coordinate tasks. The package also provides
-  `synchronized()`, rate limiters and `Backoff`.
-- `StreamWatcher` and `Pacer` support non-blocking streams. `Pacer::tryPace()` checks the budget without yielding.
-- `awaitSignal()` waits for a requested signal. `awaitShutdownSignal()` waits for SIGINT or SIGTERM.
-  `trapSignals()` handles repeated signals.
-- `onSignal()` shares a signal callback across subscriptions in the same loop.
-- `Instant` reads monotonic time. `virtualTime()` and `burnCpu()` control time in tests, and a seed shuffles
-  the fibers ready in each tick.
-- `Trace\observe()` dispatches scope events. The events record cancellation causes, spawn and wait sites,
-  and task and group names from explicit arguments, task keys or the group-creating function. A wait reports
-  its resumption to current observers. Each dispatcher receives `Trace\ObserverDetached` when its last observation ends.
-- `Trace\watchdog()` schedules a callback without keeping the event loop alive.
+- Schedule a one-shot callback with `timer()`. Pass `referenced: false` for diagnostic timers.
+
+- Name tasks and observe their lifecycle, waits and cancellation with `observe()`.
+
+- Read the nearest deadline with `remaining()` and the expired limit with `TimedOut::$timeout`.
+
+- Cancel a group’s current children and daemons with `Group::cancelChildren()` while its body continues.
+- Wait for a quorum with `some()` and process iterables with bounded concurrency using `each()` and `map()`.
+
+- Share an externally supplied value or failure across waiters with `Deferred`. Completing it twice throws `LogicException`.
+
+- Subscribe to Unix signals with `onSignal()`. Wait once with `awaitSignal()` or `awaitShutdownSignal()`,
+  or receive repeated signals inside `trapSignals()`.
+
+- Inherit callback bindings in newly created tasks and daemons with `ScopedValue`.
+- Bind values to the calling fiber with `FiberLocal`.
+- Schedule a callback with `queue()`, register a one-shot read callback with `onReadable()` and wait for peer write shutdown with `StreamWatcher`.
+
+- Limit immediate operations per event loop tick with `Pacer::pace()` and its non-suspending counterpart `tryPace()`.
+
+- Exchange values through a bounded FIFO `Channel` or use zero capacity for a rendezvous.
+
+- Run concurrent calls with `all()`, collect every outcome with `allSettled()`, or take the first success with `race()`.
+
+- Wait for stream readiness or a retry delay with `StreamWatcher::readable()`, `writable()` and `delay()`.
+  Closing the watcher ends its pending waits.
+
+- Guard critical sections with local mutexes and semaphores, optionally per key.
+
+- Run a group to completion with `async()`, start children with `Group::task()` and suspend them with `delay()`.
+  Check for completion without waiting with `Task::$isDone`.
+  An interrupted caller cancels and joins the group. A further interruption can end cleanup early. Waiting from {main} also advances timers and I/O.
+- Read additional unhandled task failures with `suppressed()`.
+- Cancel a task and its descendants with `Task::cancel()`. Delays, waits and attempts to start children of a cancelled task observe the request.
+  `TaskCancelled` requires the original `Cancelled` as its cause.
+- Protect waits during asynchronous cleanup with `shield()`.
+- A failing child cancels its parent and siblings unless its parent is already awaiting it.
+- Start owned background tasks with `Group::daemon()`.
+- Yield until the next batch of ready work with `checkpoint()` and bound a task and its descendants with `timeout()`.
+  `TimedOut` carries the deadline's original `Cancelled` as its cause.
+- Return a default on deadline expiry with `timeoutOr()`.
+- Run timers on a shared virtual clock with `virtualTime()` from {main} or an async task.
+  Overlapping calls share the clock until the last exits.
+- Shuffle ready work on real or virtual time with `randomizeSchedule($body, $seed)`.
+- Model blocking work with `block()` on real or virtual time.
+- Keep tasks, pending callbacks and remaining timer delays across virtual clock changes.
+- Report suspended task locations in `Deadlock`.
+- Share lazy initialization with `Once` and optionally retry when cancellation interrupts the callback.

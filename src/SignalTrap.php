@@ -4,31 +4,84 @@ declare(strict_types=1);
 
 namespace Thesis\Async;
 
+use function Thesis\Async\Internal\scope;
+
 /**
- * The signals caught by {@see trapSignals()} while its callable runs.
- *
- * Not a queue: like the OS, it keeps at most one pending signal per number, so a signal that comes again
- * before it is received is merged with the pending one, and never pushes out a different signal.
- * Pending signals are received in the order they first came.
+ * Receives signals caught during {@see trapSignals()}, keeping one pending delivery per signal number.
  *
  * @api
- * @extends \IteratorAggregate<int, int>
- * @phpstan-sealed Internal\SignalTrapImpl
  */
-interface SignalTrap extends \IteratorAggregate
+final class SignalTrap
 {
     /**
-     * Waits until a signal is caught.
-     *
-     * @throws \LogicException if {@see trapSignals()} has returned and nothing is pending
-     * @throws Cancelled if the scope is cancelled while waiting: then no signal has been taken
+     * @internal
+     * @template T
+     * @param non-empty-array<positive-int> $signals
+     * @param callable(self): T $fn
+     * @return T
      */
-    public function receive(): int;
+    public static function trap(array $signals, callable $fn): mixed
+    {
+        scope();
+        $trap = new self();
+        $release = [];
+
+        try {
+            foreach (array_unique($signals) as $signal) {
+                $release[] = onSignal($signal, $trap->deliver(...));
+            }
+
+            return $fn($trap);
+        } finally {
+            foreach ($release as $unsubscribe) {
+                $unsubscribe();
+            }
+
+            $trap->receivers->close();
+        }
+    }
 
     /**
-     * Receives the signals as they come, and ends once {@see trapSignals()} has returned and nothing is pending.
-     *
-     * @return \Traversable<int, int>
+     * @var array<int, int>
      */
-    public function getIterator(): \Traversable;
+    private array $pending = [];
+
+    /**
+     * @var Channel<int>
+     */
+    private readonly Channel $receivers;
+
+    private function __construct()
+    {
+        $this->receivers = new Channel(capacity: 0);
+    }
+
+    /**
+     * Returns the oldest pending signal or waits for the next delivery.
+     *
+     * @throws \LogicException if the trap has been released and drained
+     */
+    public function receive(): int
+    {
+        foreach ($this->pending as $signal) {
+            unset($this->pending[$signal]);
+
+            return $signal;
+        }
+
+        try {
+            return $this->receivers->receive();
+        } catch (ChannelClosed) {
+            throw new \LogicException('The signal trap has been released.');
+        }
+    }
+
+    private function deliver(int $signal): void
+    {
+        if ($this->receivers->trySend($signal) === SendResult::Full) {
+            $this->pending[$signal] = $signal;
+        }
+    }
+
+    private function __clone() {}
 }

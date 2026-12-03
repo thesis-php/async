@@ -12,7 +12,8 @@ namespace Thesis\Async;
 interface Service
 {
     /**
-     * Starts background work in $group. On successful return, callers can use the service immediately.
+     * Starts background work in the service group. Release partial resources if startup fails.
+     * On successful return, callers can use the service immediately.
      *
      * @throws \LogicException if startup is in progress or has already succeeded
      */

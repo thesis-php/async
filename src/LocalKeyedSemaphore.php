@@ -5,10 +5,7 @@ declare(strict_types=1);
 namespace Thesis\Async;
 
 /**
- * In-process {@see KeyedSemaphore}: a {@see LocalSemaphore} per key, fair in the same way within a key.
- *
- * A key takes memory only while it is in use: its semaphore is created by the first acquire()
- * and dropped once nobody holds or waits for it, so keys that come from outside (user ids, paths) do not pile up.
+ * Grants permits in arrival order per key. Drops the key when its last holder or waiter leaves.
  *
  * @api
  */
@@ -54,15 +51,12 @@ final class LocalKeyedSemaphore implements KeyedSemaphore
     private function leave(int|string $key): void
     {
         /** @phpstan-ignore offsetAccess.notFound (the key is in use: acquire() has counted the caller) */
-        $users = $this->users[$key] - 1;
-
-        if ($users > 0) {
-            $this->users[$key] = $users;
-
-            return;
+        if ($this->users[$key] === 1) {
+            unset($this->users[$key], $this->semaphores[$key]);
+        } else {
+            --$this->users[$key];
         }
-
-        // Nobody holds or waits: the semaphore has all its permits and may be created anew.
-        unset($this->users[$key], $this->semaphores[$key]);
     }
+
+    private function __clone() {}
 }

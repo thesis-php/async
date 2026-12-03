@@ -1,15 +1,20 @@
 {
     "name": "thesis/async",
-    "description": "Structured concurrency for PHP fibers with an event loop and task-tree cancellation.",
+    "description": "Experimental fiber event loop with task tracing, timers, channels, locks and lazy initialization.",
     "keywords": [
         "php",
         "async",
         "fibers",
-        "structured-concurrency",
-        "cancellation",
         "event-loop",
-        "lazy-initialization",
-        "signals"
+        "tracing",
+        "streams",
+        "signals",
+        "timers",
+        "channel",
+        "deferred",
+        "mutex",
+        "semaphore",
+        "lazy-initialization"
     ],
     "license": "MIT",
     "type": "library",
@@ -34,13 +39,12 @@
     },
     "require": {
         "php": "^8.6",
-        "php-64bit": "*",
         "thesis/dispatcher": "^0.4",
         "thesis/source-location": "^0.1",
         "thesis/time": "^0.4.1"
     },
     "suggest": {
-        "ext-pcntl": "To use awaitSignal() and trapSignals()"
+        "ext-pcntl": "To subscribe to Unix signals"
     },
     "autoload": {
         "psr-4": {
@@ -48,9 +52,7 @@
         },
         "files": [
             "src/Internal/internal.php",
-            "src/Trace/api.php",
-            "src/api.php",
-            "src/platform.php"
+            "src/api.php"
         ]
     },
     "extra": {

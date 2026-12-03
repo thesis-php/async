@@ -4,25 +4,12 @@ declare(strict_types=1);
 
 namespace Thesis\Async;
 
-use Thesis\Async\Internal\Context;
+use function Thesis\Async\Internal\scopedValueKey;
+use const Thesis\Async\Internal\NULL_SENTINEL;
+use const Thesis\Async\Internal\SCOPED_VALUES;
 
 /**
- * A value bound for the time a callable runs and inherited by every task started inside:
- * context of a request (a trace id, a logger context, a tenant) that has to reach all of its tasks.
- *
- * A task takes the values that are bound where {@see Group::task()} or {@see Group::daemon()} is called,
- * not where its group was created: `with()` around a spawn() is visible to the task. Binding a value later,
- * in the parent or in the task, does not affect the binding in the other fiber.
- * {@see shield()} does not hide values: it only hides cancellation.
- *
- * The object itself is the key, compared by identity: create one per kind of value, as a constant or a static property.
- * There is no set(): a value never outlives its with(), so code that runs later in the same fiber
- * never sees it.
- *
- * Outside of any with(), {@see get()} returns the default. A bound value is returned as is, even if it is null:
- * `with(null, ...)` hides an inherited value from the code inside when the default is not null.
- *
- * Callbacks of {@see onCancel()} run in the event loop and see only defaults.
+ * Binds a value for a callback and the tasks it starts.
  *
  * @api
  * @template T
@@ -30,32 +17,33 @@ use Thesis\Async\Internal\Context;
 final readonly class ScopedValue
 {
     /**
-     * @param T $default returned by {@see get()} where no value is bound
+     * @param T $default
      */
     public function __construct(
         private mixed $default = null,
     ) {}
 
+    public function isset(): bool
+    {
+        return isset(SCOPED_VALUES[scopedValueKey()][$this]);
+    }
+
     /**
-     * @return T the bound value, or the default outside of {@see with()}
+     * @return T the current value, or the default if unbound
      */
     public function get(): mixed
     {
-        /** @var T */
-        return Context::get($this, $this->default);
+        $value = SCOPED_VALUES[scopedValueKey()][$this] ?? null;
+
+        return match ($value) {
+            null => $this->default,
+            NULL_SENTINEL => null,
+            default => $value,
+        };
     }
 
     /**
-     * Whether a value is bound here, by an enclosing {@see with()} or inherited by the task: even a null one,
-     * even one equal to the default. For code that must not override a binding made by an outer layer.
-     */
-    public function isBound(): bool
-    {
-        return Context::isBound($this);
-    }
-
-    /**
-     * Runs $fn with $value bound, then restores the previous value, whatever $fn ends with.
+     * Binds $value until $fn returns or throws.
      *
      * @template R
      * @param T $value
@@ -64,6 +52,22 @@ final readonly class ScopedValue
      */
     public function with(mixed $value, callable $fn): mixed
     {
-        return Context::with(key: $this, value: $value, fn: $fn);
+        $values = SCOPED_VALUES;
+        $previous = $values[scopedValueKey()] ?? null;
+
+        /** @var \WeakMap<self<*>, mixed> $bindings */
+        $bindings = $previous === null ? new \WeakMap() : clone $previous;
+        $bindings[$this] = $value ?? NULL_SENTINEL;
+        $values[scopedValueKey()] = $bindings;
+
+        try {
+            return $fn();
+        } finally {
+            if ($previous === null) {
+                unset($values[scopedValueKey()]);
+            } else {
+                $values[scopedValueKey()] = $previous;
+            }
+        }
     }
 }

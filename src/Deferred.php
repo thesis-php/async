@@ -4,15 +4,11 @@ declare(strict_types=1);
 
 namespace Thesis\Async;
 
+use Thesis\Async\Internal\Suspension;
+use function Thesis\Async\Internal\scope;
+
 /**
- * A value that will be known later: one side completes it, any number of fibers await it.
- *
- * It is one-shot, like {@see Continuation}, but not tied to a single wait: every {@see await()},
- * before or after completion, gets the same value or error. Late {@see complete()} and {@see fail()} calls
- * are ignored and return false.
- *
- * {@see await()} goes through {@see suspend()}, so it is cancellable. Cancelling an awaiter does not affect
- * the deferred or the other awaiters.
+ * Shares a value or failure supplied by a producer with every caller of await().
  *
  * @api
  * @template T
@@ -29,53 +25,60 @@ final class Deferred
     private ?\Throwable $error = null;
 
     /**
-     * @var array<int, Continuation<null>>
+     * @var array<int, Suspension>
      */
     private array $waiters = [];
 
     /**
      * @param T $value
-     * @return bool whether this call won, false if the deferred is already done
+     * @throws \LogicException if the deferred is already complete
      */
-    public function complete(mixed $value = null): bool
+    public function complete(mixed $value): void
     {
-        return $this->settle($value, null);
-    }
-
-    /**
-     * @return bool whether this call won, false if the deferred is already done
-     * @throws \ValueError if $error is {@see Cancelled}: it would be thrown in awaiters whose scope is not cancelled
-     */
-    public function fail(\Throwable $error): bool
-    {
-        if ($error instanceof Cancelled) {
-            throw new \ValueError(
-                message: 'A deferred cannot fail with Cancelled: its awaiters are not cancelled. Fail it with a regular exception.',
-            );
+        if ($this->isDone) {
+            throw new \LogicException('The deferred is already complete.');
         }
 
-        return $this->settle(null, $error);
+        $this->value = $value;
+        $this->finish();
     }
 
     /**
-     * Does not suspend if the deferred is already done: its value is returned even in a cancelled scope,
-     * so it is not a cancellation point then, and it does not yield to the event loop.
-     *
+     * @throws \LogicException if the deferred is already complete
+     * @throws \ValueError if $error is Cancelled, which belongs to the cancelled task
+     */
+    public function fail(\Throwable $error): void
+    {
+        if ($error instanceof Cancelled) {
+            throw new \ValueError('A deferred cannot deliver Cancelled to other tasks.');
+        }
+
+        if ($this->isDone) {
+            throw new \LogicException('The deferred is already complete.');
+        }
+
+        $this->error = $error;
+        $this->finish();
+    }
+
+    /**
      * @return T
-     * @throws \Throwable the error passed to {@see fail()}
+     * @throws \Throwable the error supplied to fail()
+     * @throws Cancelled if the caller is cancelled, including when the deferred is already complete
      */
     public function await(): mixed
     {
-        if (!$this->isDone) {
-            suspend(function (Continuation $continuation) {
-                /** @var Continuation<null> $continuation */
-                $id = spl_object_id($continuation);
-                $this->waiters[$id] = $continuation;
+        $scope = scope();
 
-                return function () use ($id) {
-                    unset($this->waiters[$id]);
-                };
-            });
+        if (!$this->isDone) {
+            $suspension = new Suspension();
+            $this->waiters[$suspension->id] = $suspension;
+
+            try {
+                $scope->waitFor($suspension);
+            } finally {
+                unset($this->waiters[$suspension->id]);
+            }
         }
 
         if ($this->error !== null) {
@@ -86,26 +89,16 @@ final class Deferred
         return $this->value;
     }
 
-    /**
-     * @param ?T $value
-     */
-    private function settle(mixed $value, ?\Throwable $error): bool
+    private function finish(): void
     {
-        if ($this->isDone) {
-            return false;
-        }
-
         $this->isDone = true;
-        $this->value = $value;
-        $this->error = $error;
 
-        $waiters = $this->waiters;
-        $this->waiters = [];
-
-        foreach ($waiters as $waiter) {
-            $waiter->resume();
+        foreach ($this->waiters as $waiter) {
+            $waiter->wake();
         }
 
-        return true;
+        $this->waiters = [];
     }
+
+    private function __clone() {}
 }
